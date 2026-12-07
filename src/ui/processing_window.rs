@@ -275,7 +275,7 @@ pub(crate) fn show(
                         });
                         secondary_text(
                             ui,
-                            "归一化沿用原版：先对称，再取最高 20 个有限值的均值。",
+                            "对称处理：减去保留点最大、最小 Y 值的中点，使上下极值关于 Y=0 对称。归一化先对称，再取最高 20 个有限值的均值；均不计已删除点。",
                         );
 
                         if selected_dataset == active_dataset

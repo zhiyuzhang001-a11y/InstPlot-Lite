@@ -27,27 +27,29 @@ pub fn apply_to_dataset(
             &dataset.alive,
             *zero_baseline,
         ),
-        ProcessingOperation::Center => center_values(y),
+        ProcessingOperation::Center => apply_to_retained_values(y, &dataset.alive, center_values),
         ProcessingOperation::CenterNormalize { top_n } => {
-            let centered = center_values(y)?;
-            let midpoint = match centered.metadata {
-                ProcessingMetadata::Center { midpoint } => midpoint,
-                _ => unreachable!(),
-            };
-            let mut normalized = normalize_values(&centered.values, *top_n)?;
-            if let ProcessingMetadata::Normalize {
-                scale,
-                top_n: actual_top_n,
-                ..
-            } = normalized.metadata
-            {
-                normalized.metadata = ProcessingMetadata::Normalize {
-                    midpoint,
+            apply_to_retained_values(y, &dataset.alive, |y| {
+                let centered = center_values(y)?;
+                let midpoint = match centered.metadata {
+                    ProcessingMetadata::Center { midpoint } => midpoint,
+                    _ => unreachable!(),
+                };
+                let mut normalized = normalize_values(&centered.values, *top_n)?;
+                if let ProcessingMetadata::Normalize {
                     scale,
                     top_n: actual_top_n,
-                };
-            }
-            Ok(normalized)
+                    ..
+                } = normalized.metadata
+                {
+                    normalized.metadata = ProcessingMetadata::Normalize {
+                        midpoint,
+                        scale,
+                        top_n: actual_top_n,
+                    };
+                }
+                Ok(normalized)
+            })
         }
         ProcessingOperation::LinearBackground {
             x_column,
@@ -113,6 +115,28 @@ pub fn apply_to_dataset(
             *b,
         ),
     }
+}
+
+// Deleted rows remain in the columns for undo. Exclude them from both the
+// midrange and normalization statistics, and leave their stored values intact.
+fn apply_to_retained_values(
+    values: &[f64],
+    alive: &[bool],
+    process: impl FnOnce(&[f64]) -> Result<ProcessingResult, ProcessingError>,
+) -> Result<ProcessingResult, ProcessingError> {
+    let mut retained = values.to_vec();
+    for (value, alive) in retained.iter_mut().zip(alive) {
+        if !alive {
+            *value = f64::NAN;
+        }
+    }
+    let mut result = process(&retained)?;
+    for ((value, original), alive) in result.values.iter_mut().zip(values).zip(alive) {
+        if !alive {
+            *value = *original;
+        }
+    }
+    Ok(result)
 }
 
 fn formula_values(
@@ -201,6 +225,56 @@ mod tests {
                     "{actual} != {expected}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn center_ignores_deleted_extrema_at_small_measurement_scales() {
+        let mut dataset = dataset(&[0.0, 1.0, 2.0, 3.0], &[-100e-6, -9e-6, 4e-6, 100e-6]);
+        dataset.delete_rows(&[0, 3]);
+        let result = apply_to_dataset(&dataset, 1, &ProcessingOperation::Center).unwrap();
+        assert_close(&result.values, &[-100e-6, -6.5e-6, 6.5e-6, 100e-6], 1e-18);
+        assert_eq!(dataset.alive, [false, true, true, false]);
+        let ProcessingMetadata::Center { midpoint } = result.metadata else {
+            panic!()
+        };
+        assert!((midpoint + 2.5e-6).abs() < 1e-18);
+        dataset.columns[1].values = result.values;
+        let repeated = apply_to_dataset(&dataset, 1, &ProcessingOperation::Center).unwrap();
+        assert_close(&repeated.values, &dataset.columns[1].values, 1e-18);
+    }
+
+    #[test]
+    fn normalization_ignores_deleted_points_in_both_center_and_scale() {
+        let mut dataset = dataset(&[0.0, 1.0, 2.0, 3.0], &[-100.0, 2.0, 6.0, 100.0]);
+        dataset.delete_rows(&[0, 3]);
+        let result = apply_to_dataset(
+            &dataset,
+            1,
+            &ProcessingOperation::CenterNormalize { top_n: 1 },
+        )
+        .unwrap();
+        assert_close(&result.values, &[-100.0, -1.0, 1.0, 100.0], 0.0);
+        assert_eq!(
+            result.metadata,
+            ProcessingMetadata::Normalize {
+                midpoint: 4.0,
+                scale: 2.0,
+                top_n: 1
+            }
+        );
+    }
+
+    #[test]
+    fn centering_rejects_curves_without_retained_finite_values() {
+        let mut dataset = dataset(&[0.0, 1.0], &[1.0, f64::NAN]);
+        dataset.delete_rows(&[0]);
+        for operation in [
+            ProcessingOperation::Center,
+            ProcessingOperation::CenterNormalize { top_n: 20 },
+        ] {
+            let error = apply_to_dataset(&dataset, 1, &operation).unwrap_err();
+            assert_eq!(error.code, "no_finite_values");
         }
     }
 

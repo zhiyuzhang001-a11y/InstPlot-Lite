@@ -1695,12 +1695,12 @@ fn processing_summary(metadata: &ProcessingMetadata) -> String {
                 "保留左侧基准，仅去斜率"
             }
         ),
-        ProcessingMetadata::Center { midpoint } => format!("中点 {midpoint:.6}"),
+        ProcessingMetadata::Center { midpoint } => format!("已减去保留点的中点 {midpoint:.6e}"),
         ProcessingMetadata::Normalize {
             midpoint,
             scale,
             top_n,
-        } => format!("中点 {midpoint:.6}，尺度 {scale:.6}，取 {top_n} 点"),
+        } => format!("中点 {midpoint:.6e}，尺度 {scale:.6e}，取 {top_n} 点"),
         ProcessingMetadata::PolynomialBackground { order } => {
             format!("已减去 {order} 阶多项式背底")
         }
@@ -1762,6 +1762,37 @@ mod linear_batch_tests {
             zero_baseline: true,
         }
     }
+    #[test]
+    fn centering_after_deletion_round_trips_in_both_result_modes() {
+        for mode in [
+            ProcessingResultMode::Overwrite,
+            ProcessingResultMode::Retain,
+        ] {
+            let mut app = app();
+            app.processing_settings.scope = ProcessingScope::Current;
+            app.processing_settings.result_mode = mode;
+            app.datasets[0].columns[1].values = vec![-100e-6, -9e-6, 4e-6, 100e-6];
+            let original = app.datasets[0].columns[1].values.clone();
+            let rows = app.datasets[0].delete_rows(&[0, 3]);
+            app.history.record_delete(0, rows);
+            app.apply_processing(ProcessingOperation::Center, "对称");
+            let result_column = app.y_column;
+            let values = app.datasets[0].columns[result_column].values.clone();
+            assert!((values[1] + 6.5e-6).abs() < 1e-18);
+            assert!((values[2] - 6.5e-6).abs() < 1e-18);
+            assert!(app.status.contains("e-6"));
+            app.undo();
+            assert_eq!(app.datasets[0].columns[1].values, original);
+            assert_eq!(app.datasets[0].columns.len(), 2);
+            app.undo();
+            assert_eq!(app.datasets[0].alive, [true; 4]);
+            app.redo();
+            app.redo();
+            assert_eq!(app.datasets[0].alive, [false, true, true, false]);
+            assert_eq!(app.datasets[0].columns[result_column].values, values);
+        }
+    }
+
     #[test]
     fn linear_batch_maps_columns_by_name_and_undo_redo_is_one_atomic_step() {
         let mut app = app();
