@@ -47,6 +47,29 @@ enum EditCommand {
 }
 
 impl EditCommand {
+    fn changed_columns(&self, datasets: &[DataSet]) -> Vec<(usize, Option<String>)> {
+        match self {
+            Self::Delete(command) => vec![(command.dataset_index, None)],
+            Self::AddColumn(command) => {
+                vec![(command.dataset_index, Some(command.column_name.clone()))]
+            }
+            Self::AddColumns(commands) => commands
+                .iter()
+                .map(|command| (command.dataset_index, Some(command.column_name.clone())))
+                .collect(),
+            Self::ReplaceColumns(commands) => commands
+                .iter()
+                .map(|command| {
+                    let name = datasets
+                        .get(command.dataset_index)
+                        .and_then(|dataset| dataset.columns.get(command.column_index))
+                        .map(|column| column.name.clone());
+                    (command.dataset_index, name)
+                })
+                .collect(),
+        }
+    }
+
     fn retained_bytes(&self) -> usize {
         match self {
             Self::Delete(command) => {
@@ -213,6 +236,18 @@ pub struct EditHistory {
 }
 
 impl EditHistory {
+    pub fn undo_changes(&self, datasets: &[DataSet]) -> Vec<(usize, Option<String>)> {
+        self.undo
+            .back()
+            .map_or_else(Vec::new, |command| command.changed_columns(datasets))
+    }
+
+    pub fn redo_changes(&self, datasets: &[DataSet]) -> Vec<(usize, Option<String>)> {
+        self.redo
+            .last()
+            .map_or_else(Vec::new, |command| command.changed_columns(datasets))
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }

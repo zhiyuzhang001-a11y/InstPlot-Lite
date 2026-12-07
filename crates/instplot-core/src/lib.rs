@@ -66,6 +66,28 @@ pub fn generated_plot_id(path: &Path, columns: &[NumericColumn]) -> String {
 }
 
 impl DataSet {
+    /// Original row IDs in the current working data, including missing cells.
+    /// Deletion is reversible: excluded rows remain only in the backing store.
+    pub fn retained_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.alive
+            .iter()
+            .enumerate()
+            .filter_map(|(row, alive)| alive.then_some(row))
+    }
+
+    pub fn retained_column_range(&self, column: usize) -> Option<[f64; 2]> {
+        let values = &self.columns.get(column)?.values;
+        self.retained_rows()
+            .filter_map(|row| values.get(row).copied())
+            .filter(|value| value.is_finite())
+            .fold(None, |range, value| {
+                Some(match range {
+                    Some([min, max]) => [f64::min(min, value), f64::max(max, value)],
+                    None => [value, value],
+                })
+            })
+    }
+
     pub fn display_name(&self) -> String {
         if let Some(label) = &self.label {
             return label.clone();
@@ -148,14 +170,11 @@ impl DataSet {
             .columns
             .get(y_column)
             .map_or(&[][..], |column| column.values.as_slice());
-        x_values
-            .iter()
-            .zip(y_values)
-            .zip(&self.alive)
-            .enumerate()
-            .filter_map(|(row_index, ((x, y), alive))| {
-                (*alive && x.is_finite() && y.is_finite()).then_some((row_index, [*x, *y]))
-            })
+        self.retained_rows().filter_map(move |row_index| {
+            let x = *x_values.get(row_index)?;
+            let y = *y_values.get(row_index)?;
+            (x.is_finite() && y.is_finite()).then_some((row_index, [x, y]))
+        })
     }
 
     pub fn rows_in_bounds(

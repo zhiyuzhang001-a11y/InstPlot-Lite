@@ -268,6 +268,24 @@ pub fn evaluate_formula_values(
     if x.len() != y.len() {
         return Err(FitError::new("invalid_data", "X 列和 Y 列长度不一致"));
     }
+    evaluate_formula_rows(
+        source,
+        x.iter()
+            .zip(y)
+            .enumerate()
+            .map(|(row, (&x, &y))| (row, x, y)),
+        a,
+        b,
+    )
+}
+
+/// Evaluate selected rows while reporting errors against original source IDs.
+pub fn evaluate_formula_rows(
+    source: &str,
+    rows: impl IntoIterator<Item = (usize, f64, f64)>,
+    a: f64,
+    b: f64,
+) -> Result<Vec<f64>, FitError> {
     if !a.is_finite() || !b.is_finite() {
         return Err(FitError::new("invalid_parameters", "a 和 b 必须是有限数值"));
     }
@@ -277,10 +295,8 @@ pub fn evaluate_formula_values(
     }
     let axis = formula_output_axis(&normalized)?;
     let parsed = FormulaExpression::parse(&normalized)?;
-    x.iter()
-        .zip(y)
-        .enumerate()
-        .map(|(row, (x, y))| {
+    rows.into_iter()
+        .map(|(row, x, y)| {
             let source_value = match axis {
                 FormulaAxis::X => x,
                 FormulaAxis::Y => y,
@@ -288,7 +304,7 @@ pub fn evaluate_formula_values(
             if !source_value.is_finite() {
                 return Ok(f64::NAN);
             }
-            let value = parsed.evaluate(*x, *y, a, b).map_err(|error| {
+            let value = parsed.evaluate(x, y, a, b).map_err(|error| {
                 FitError::new(
                     "formula_error",
                     format!("第 {} 行无法计算：{error}", row + 1),
