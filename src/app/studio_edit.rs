@@ -84,7 +84,7 @@ impl InstPlotLiteApp {
         self.fit_settings.message.clear();
         self.processing_settings.scope = ProcessingScope::Current;
         self.processing_settings.selected_datasets = vec![true];
-        if let Some([min, max]) = finite_range(&self.datasets[0].columns[self.x_column].values) {
+        if let Some([min, max]) = self.datasets[0].retained_column_range(self.x_column) {
             self.processing_settings.fit_min = min;
             self.processing_settings.fit_max = max;
             self.processing_settings.local_min = min;

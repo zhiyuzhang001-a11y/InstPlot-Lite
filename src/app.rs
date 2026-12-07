@@ -424,6 +424,9 @@ impl InstPlotLiteApp {
         let changed = dataset.delete_rows(&pending.rows);
         let count = changed.len();
         self.history.record_delete(pending.dataset_index, changed);
+        if count > 0 {
+            self.invalidate_derived_state(&[(pending.dataset_index, None)]);
+        }
         self.status = format!("已删除 {count} 个点；可使用撤销恢复");
     }
 
@@ -458,8 +461,7 @@ impl InstPlotLiteApp {
         let range = self
             .datasets
             .get(self.active_dataset)
-            .and_then(|dataset| dataset.columns.get(self.x_column))
-            .and_then(|column| finite_range(&column.values));
+            .and_then(|dataset| dataset.retained_column_range(self.x_column));
         if let Some([minimum, maximum]) = range {
             self.processing_settings.fit_min = minimum;
             self.processing_settings.fit_max = maximum;
@@ -587,6 +589,7 @@ impl InstPlotLiteApp {
         let mut added_columns = Vec::with_capacity(pending.len());
         let mut replaced_columns = Vec::with_capacity(pending.len());
         let mut active_result_column = None;
+        let mut changes = Vec::with_capacity(pending.len());
         for (dataset_index, y_column, source_column, dataset_operation, column_name, result) in
             pending
         {
@@ -619,6 +622,10 @@ impl InstPlotLiteApp {
                 ));
                 column_index
             };
+            changes.push((
+                dataset_index,
+                Some(dataset.columns[column_index].name.clone()),
+            ));
             if dataset_index == self.active_dataset {
                 active_result_column = Some(column_index);
             }
@@ -636,8 +643,7 @@ impl InstPlotLiteApp {
                 self.y_column = column_index;
             }
         }
-        self.reset_view = true;
-        self.visible_x_range = None;
+        self.invalidate_derived_state(&changes);
         let axis = if formula_targets_x { "X" } else { "Y" };
         let result_text = if self.processing_settings.result_mode == ProcessingResultMode::Overwrite
         {
@@ -793,19 +799,11 @@ impl InstPlotLiteApp {
         let Some(dataset) = self.datasets.get(self.active_dataset) else {
             return;
         };
-        if let Some(range) = dataset
-            .columns
-            .get(self.x_column)
-            .and_then(|column| finite_range(&column.values))
-        {
+        if let Some(range) = dataset.retained_column_range(self.x_column) {
             self.fit_settings.x_min = range[0];
             self.fit_settings.x_max = range[1];
         }
-        if let Some(range) = dataset
-            .columns
-            .get(self.y_column)
-            .and_then(|column| finite_range(&column.values))
-        {
+        if let Some(range) = dataset.retained_column_range(self.y_column) {
             self.fit_settings.y_min = range[0];
             self.fit_settings.y_max = range[1];
         }
@@ -1365,8 +1363,10 @@ impl InstPlotLiteApp {
     }
 
     fn undo(&mut self) {
+        let changes = self.history.undo_changes(&self.datasets);
         if let Some(effect) = self.history.undo(&mut self.datasets) {
             self.clamp_columns();
+            self.invalidate_derived_state(&changes);
             self.status = match effect {
                 HistoryEffect::Rows(count) => format!("已撤销，恢复 {count} 个点"),
                 HistoryEffect::Column(name) => format!("已撤销数据处理“{name}”"),
@@ -1376,13 +1376,42 @@ impl InstPlotLiteApp {
     }
 
     fn redo(&mut self) {
+        let changes = self.history.redo_changes(&self.datasets);
         if let Some(effect) = self.history.redo(&mut self.datasets) {
             self.clamp_columns();
+            self.invalidate_derived_state(&changes);
             self.status = match effect {
                 HistoryEffect::Rows(count) => format!("已重做，删除 {count} 个点"),
                 HistoryEffect::Column(name) => format!("已重做数据处理“{name}”"),
                 HistoryEffect::Columns(count) => format!("已重做 {count} 条曲线的数据处理"),
             };
+        }
+    }
+
+    // Any edit invalidates previews; fitted results are invalidated only when
+    // their actual source rows or X/Y columns change. Other curves stay intact.
+    fn invalidate_derived_state(&mut self, changes: &[(usize, Option<String>)]) {
+        self.processing_settings.linear_preview = None;
+        let previous_count = self.fit_results.overlays.len();
+        self.fit_results.overlays.retain(|overlay| {
+            !changes.iter().any(|(index, column)| {
+                self.datasets.get(*index).is_some_and(|dataset| {
+                    overlay.target.source_dataset_ids.contains(&dataset.plot_id)
+                        && column.as_ref().is_none_or(|name| {
+                            name == &overlay.target.x_column_name
+                                || name == &overlay.target.y_column_name
+                        })
+                })
+            })
+        });
+        if self.fit_results.overlays.len() != previous_count {
+            self.fit_settings.message = "源数据已变化，相关旧拟合已失效，请重新拟合。".to_owned();
+        }
+        if changes
+            .iter()
+            .any(|(index, _)| *index == self.active_dataset)
+        {
+            self.reset_after_coordinate_change();
         }
     }
 }
@@ -1575,16 +1604,6 @@ fn data_export_text_format(format: DataExportFormat) -> Option<data_export::Text
     }
 }
 
-fn finite_range(values: &[f64]) -> Option<[f64; 2]> {
-    let mut minimum = f64::INFINITY;
-    let mut maximum = f64::NEG_INFINITY;
-    for value in values.iter().copied().filter(|value| value.is_finite()) {
-        minimum = minimum.min(value);
-        maximum = maximum.max(value);
-    }
-    (minimum.is_finite() && maximum.is_finite()).then_some([minimum, maximum])
-}
-
 fn unique_column_name(dataset: &data::DataSet, requested: &str) -> String {
     if !dataset
         .columns
@@ -1762,6 +1781,204 @@ mod linear_batch_tests {
             zero_baseline: true,
         }
     }
+    #[test]
+    fn batch_processing_chains_current_results_in_both_modes_and_replays_atomically() {
+        for mode in [
+            ProcessingResultMode::Overwrite,
+            ProcessingResultMode::Retain,
+        ] {
+            let mut app = app();
+            app.processing_settings.result_mode = mode;
+            for (i, column) in [(0, 1), (1, 0)] {
+                app.datasets[i].columns[column].values[2] = 999.0;
+                let rows = app.datasets[i].delete_rows(&[2]);
+                app.history.record_delete(i, rows);
+            }
+            let before = app.datasets.clone();
+            app.apply_processing(
+                ProcessingOperation::PolynomialBackground {
+                    x_column: 0,
+                    fit_min: 0.0,
+                    fit_max: 10.0,
+                    order: 1,
+                },
+                "背景",
+            );
+            app.apply_processing(
+                ProcessingOperation::Formula {
+                    x_column: 0,
+                    expression: "y+10".into(),
+                    a: 1.0,
+                    b: 0.0,
+                },
+                "公式",
+            );
+            app.apply_processing(
+                ProcessingOperation::Denoise {
+                    window_length: 3,
+                    polyorder: 1,
+                    range: None,
+                },
+                "去噪",
+            );
+            for (i, source) in [(0, 1), (1, 0)] {
+                let column = if mode == ProcessingResultMode::Overwrite {
+                    source
+                } else {
+                    4
+                };
+                let values = &app.datasets[i].columns[column].values;
+                for row in [0, 1, 3] {
+                    assert!((values[row] - 10.0).abs() < 1e-11, "{mode:?}: {values:?}");
+                }
+                assert_eq!(values[2], 999.0);
+            }
+            let final_data = app.datasets.clone();
+            for _ in 0..3 {
+                app.undo();
+            }
+            for (actual, expected) in app.datasets.iter().zip(&before) {
+                assert_eq!(actual.columns.len(), expected.columns.len());
+                for (a, b) in actual.columns.iter().zip(&expected.columns) {
+                    assert_eq!(a.values, b.values);
+                }
+                assert_eq!(actual.alive, expected.alive);
+            }
+            for _ in 0..3 {
+                app.redo();
+            }
+            for (actual, expected) in app.datasets.iter().zip(&final_data) {
+                for (a, b) in actual.columns.iter().zip(&expected.columns) {
+                    assert_eq!(a.values, b.values);
+                }
+                assert_eq!(actual.alive, expected.alive);
+            }
+        }
+    }
+
+    #[test]
+    fn changing_x_then_removing_background_uses_latest_selected_coordinates() {
+        for mode in [
+            ProcessingResultMode::Overwrite,
+            ProcessingResultMode::Retain,
+        ] {
+            let mut app = app();
+            app.processing_settings.scope = ProcessingScope::Current;
+            app.processing_settings.result_mode = mode;
+            app.datasets[0].columns[0].values = vec![1.0, 2.0, 4.0, 5.0];
+            app.datasets[0].columns[1].values = vec![1.0, 4.0, 16.0, 25.0];
+            app.apply_processing(
+                ProcessingOperation::Formula {
+                    x_column: 0,
+                    expression: "x*x".into(),
+                    a: 1.0,
+                    b: 0.0,
+                },
+                "公式",
+            );
+            app.apply_processing(
+                ProcessingOperation::PolynomialBackground {
+                    x_column: app.x_column,
+                    fit_min: 0.0,
+                    fit_max: 25.0,
+                    order: 1,
+                },
+                "背景",
+            );
+            assert!(
+                app.datasets[0].columns[app.y_column]
+                    .values
+                    .iter()
+                    .all(|y| y.abs() < 1e-11)
+            );
+        }
+    }
+
+    #[test]
+    fn edits_undo_and_redo_invalidate_only_fits_with_changed_inputs() {
+        let mut app = app();
+        app.fit_settings.scope = FitScope::Selected;
+        app.fit_settings.selected_datasets = vec![true, true];
+        app.fit_settings.degree = 1;
+        app.execute_fit();
+        assert_eq!(app.fit_results.overlays.len(), 2);
+        app.pending_deletion = Some(PendingDeletion {
+            dataset_index: 0,
+            rows: vec![2],
+            x_column: 0,
+            y_column: 1,
+        });
+        app.apply_pending_deletion();
+        assert_eq!(app.fit_results.overlays.len(), 1);
+        assert_eq!(
+            app.fit_results.overlays[0].target.source_dataset_ids,
+            vec!["b"]
+        );
+        let (x, y) = app.collect_fit_values(0, 0, 1).unwrap();
+        assert_eq!(x.len(), 3);
+        assert_eq!(y, vec![5.0, 7.0, 25.0]);
+        app.fit_settings.scope = FitScope::Current;
+        app.execute_fit();
+        assert_eq!(app.fit_results.overlays.len(), 2);
+        app.undo();
+        assert_eq!(app.fit_results.overlays.len(), 1);
+        app.execute_fit();
+        app.redo();
+        assert_eq!(app.fit_results.overlays.len(), 1);
+        app.execute_fit();
+        app.processing_settings.scope = ProcessingScope::Current;
+        app.processing_settings.result_mode = ProcessingResultMode::Retain;
+        app.apply_processing(ProcessingOperation::Center, "对称");
+        assert_eq!(
+            app.fit_results.overlays.len(),
+            2,
+            "retaining a new column does not change original fit inputs"
+        );
+        app.execute_fit();
+        assert_eq!(app.fit_results.overlays.len(), 3);
+        app.processing_settings.result_mode = ProcessingResultMode::Overwrite;
+        app.apply_processing(ProcessingOperation::Center, "对称");
+        assert_eq!(app.fit_results.overlays.len(), 2);
+        app.execute_fit();
+        app.undo();
+        assert_eq!(app.fit_results.overlays.len(), 2);
+        app.execute_fit();
+        app.redo();
+        assert_eq!(app.fit_results.overlays.len(), 2);
+    }
+
+    #[test]
+    fn range_defaults_are_based_on_retained_rows_and_latest_values() {
+        let mut app = app();
+        app.datasets[0].delete_rows(&[0, 3]);
+        app.refresh_fit_defaults_from_active_dataset();
+        assert_eq!([app.fit_settings.x_min, app.fit_settings.x_max], [1.0, 9.0]);
+        assert_eq!(
+            [app.fit_settings.y_min, app.fit_settings.y_max],
+            [7.0, 23.0]
+        );
+        let context = egui::Context::default();
+        app.open_processing_window(&context);
+        assert_eq!(
+            [
+                app.processing_settings.fit_min,
+                app.processing_settings.fit_max
+            ],
+            [1.0, 9.0]
+        );
+        app.datasets[0].columns[0].values[2] = 4.0;
+        app.open_processing_window(&context); // Existing user settings remain intentional.
+        app.processing_open = false;
+        app.open_processing_window(&context);
+        assert_eq!(
+            [
+                app.processing_settings.local_min,
+                app.processing_settings.local_max
+            ],
+            [1.0, 4.0]
+        );
+    }
+
     #[test]
     fn centering_after_deletion_round_trips_in_both_result_modes() {
         for mode in [

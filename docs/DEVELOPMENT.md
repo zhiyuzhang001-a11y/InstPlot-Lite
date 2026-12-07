@@ -45,6 +45,33 @@ See [the consolidation design](CODE_CONSOLIDATION_PLAN.md) and
 boundaries. UI-only refactors must preserve user-visible behavior and keep the
 action flow directed from `app` to `ui`.
 
+## Current working data
+
+`DataSet.columns` contains undo backing storage, including deleted rows. It is
+not an analysis input. `DataSet::retained_rows()` defines the current working
+rows in their original order; `row_points()` also requires finite X/Y values
+for fitting and selection. Default ranges use `retained_column_range()`.
+
+Every processing action, preview and history replay must use
+`instplot_processing::apply_to_dataset`. Its `RetainedInput` validates shapes,
+reads the latest selected columns and compacts retained rows before dispatching
+any algorithm. Missing cells remain missing; deleted rows do not become NaN
+gaps in a smoothing window. Results are mapped back to original row IDs, with
+excluded cells preserved bit for bit. X formulas map back into the X column,
+and formula errors retain original source row numbers. Do not call a numerical
+kernel on raw dataset columns from a UI or history path.
+
+After edits, `invalidate_derived_state` discards previews and fitted overlays
+whose source rows or selected X/Y columns changed. Other datasets and fits on
+unchanged columns remain intact. Undo and redo report affected inputs through
+the history command, so replay follows the same invalidation rule. An old fit
+is not silently treated as a fit of the edited data; the user fits again.
+
+The processing regression suite compares every action against physically
+removed rows and checks deleted-cell preservation, smoothing neighbors, formula
+domain errors, and X output. App tests cover current-column chains, batch
+processing in both result modes, undo/redo, default ranges and fit invalidation.
+
 ## One-command release
 
 After committing and pushing the version bump and

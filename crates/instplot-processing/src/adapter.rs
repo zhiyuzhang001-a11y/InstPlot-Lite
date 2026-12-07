@@ -6,50 +6,126 @@ use crate::{
 use instplot_core::DataSet;
 use instplot_fitting as fitting;
 
+/// The only dataset entry point for processing, previews and history replay.
+/// Algorithms receive a compact snapshot of the current retained rows, never
+/// the undo backing storage. Results are scattered back to original row IDs.
 pub fn apply_to_dataset(
     dataset: &DataSet,
     y_column: usize,
     operation: &ProcessingOperation,
 ) -> Result<ProcessingResult, ProcessingError> {
-    let y = dataset
-        .columns
-        .get(y_column)
-        .ok_or_else(|| processing_error("processing", "missing_column", "Y 列不存在"))?
-        .values
-        .as_slice();
+    let input = RetainedInput::new(dataset)?;
+    let output_column = match operation {
+        ProcessingOperation::Formula {
+            x_column,
+            expression,
+            ..
+        } if fitting::formula_output_axis(expression)
+            .map_err(|e| processing_error("formula", e.code, e.reason))?
+            == fitting::FormulaAxis::X =>
+        {
+            *x_column
+        }
+        _ => y_column,
+    };
+    let mut result = apply_to_retained(&input, y_column, operation)?;
+    if result.values.len() != input.rows.len() {
+        return Err(processing_error(
+            "processing",
+            "invalid_result_length",
+            "处理结果与保留行数不一致",
+        ));
+    }
+    let mut values = dataset.columns[output_column].values.clone();
+    for (&row, value) in input.rows.iter().zip(result.values) {
+        values[row] = value;
+    }
+    result.values = values;
+    Ok(result)
+}
+
+struct RetainedInput<'a> {
+    dataset: &'a DataSet,
+    rows: Vec<usize>,
+}
+
+impl<'a> RetainedInput<'a> {
+    fn new(dataset: &'a DataSet) -> Result<Self, ProcessingError> {
+        if dataset.alive.len() != dataset.row_count {
+            return Err(processing_error(
+                "processing",
+                "length_mismatch",
+                "删点状态与数据行数不一致",
+            ));
+        }
+        let rows: Vec<_> = dataset.retained_rows().collect();
+        if rows.is_empty() {
+            return Err(processing_error(
+                "processing",
+                "no_finite_values",
+                "没有保留的可处理数据点",
+            ));
+        }
+        Ok(Self { dataset, rows })
+    }
+
+    fn column(&self, column: usize, axis: &str) -> Result<Vec<f64>, ProcessingError> {
+        let values = &self
+            .dataset
+            .columns
+            .get(column)
+            .ok_or_else(|| {
+                processing_error("processing", "missing_column", format!("{axis} 列不存在"))
+            })?
+            .values;
+        if values.len() != self.dataset.row_count {
+            return Err(processing_error(
+                "processing",
+                "length_mismatch",
+                format!("{axis} 列与数据行数不一致"),
+            ));
+        }
+        Ok(self.rows.iter().map(|&row| values[row]).collect())
+    }
+}
+
+fn apply_to_retained(
+    input: &RetainedInput<'_>,
+    y_column: usize,
+    operation: &ProcessingOperation,
+) -> Result<ProcessingResult, ProcessingError> {
+    let y = input.column(y_column, "Y")?;
     match operation {
         ProcessingOperation::AutoLinearBackground {
             x_column,
             zero_baseline,
         } => crate::remove_auto_linear_background(
-            column_values(dataset, *x_column, "auto_linear_background")?,
-            y,
-            &dataset.alive,
+            &input.column(*x_column, "X")?,
+            &y,
+            &[],
             *zero_baseline,
         ),
-        ProcessingOperation::Center => apply_to_retained_values(y, &dataset.alive, center_values),
+        ProcessingOperation::Center => center_values(&y),
         ProcessingOperation::CenterNormalize { top_n } => {
-            apply_to_retained_values(y, &dataset.alive, |y| {
-                let centered = center_values(y)?;
-                let midpoint = match centered.metadata {
-                    ProcessingMetadata::Center { midpoint } => midpoint,
-                    _ => unreachable!(),
-                };
-                let mut normalized = normalize_values(&centered.values, *top_n)?;
-                if let ProcessingMetadata::Normalize {
+            let centered = center_values(&y)?;
+            let midpoint = match centered.metadata {
+                ProcessingMetadata::Center { midpoint } => midpoint,
+                _ => unreachable!(),
+            };
+            let mut normalized = normalize_values(&centered.values, *top_n)?;
+            if let ProcessingMetadata::Normalize {
+                scale,
+                top_n: actual_top_n,
+                ..
+            } = normalized.metadata
+            {
+                normalized.metadata = ProcessingMetadata::Normalize {
+                    midpoint,
                     scale,
                     top_n: actual_top_n,
-                    ..
-                } = normalized.metadata
-                {
-                    normalized.metadata = ProcessingMetadata::Normalize {
-                        midpoint,
-                        scale,
-                        top_n: actual_top_n,
-                    };
-                }
-                Ok(normalized)
-            })
+                };
+            }
+            Ok(normalized)
         }
         ProcessingOperation::LinearBackground {
             x_column,
@@ -57,9 +133,9 @@ pub fn apply_to_dataset(
             right,
             zero_baseline,
         } => remove_linear_background(
-            column_values(dataset, *x_column, "linear_background")?,
-            y,
-            &dataset.alive,
+            &input.column(*x_column, "X")?,
+            &y,
+            &[],
             *left,
             *right,
             *zero_baseline,
@@ -70,8 +146,8 @@ pub fn apply_to_dataset(
             fit_max,
             order,
         } => remove_polynomial_background(
-            column_values(dataset, *x_column, "background")?,
-            y,
+            &input.column(*x_column, "X")?,
+            &y,
             *fit_min,
             *fit_max,
             *order,
@@ -84,8 +160,8 @@ pub fn apply_to_dataset(
             anchor,
             strength,
         } => local_flatten_values(
-            column_values(dataset, *x_column, "local_flatten")?,
-            y,
+            &input.column(*x_column, "X")?,
+            &y,
             *x1,
             *x2,
             *transition,
@@ -97,77 +173,38 @@ pub fn apply_to_dataset(
             polyorder,
             range,
         } => {
-            let x_range = range
-                .map(|(column, x1, x2)| Ok((column_values(dataset, column, "denoise")?, x1, x2)))
+            let x = range
+                .map(|(column, _, _)| input.column(column, "X"))
                 .transpose()?;
-            denoise_values(y, *window_length, *polyorder, x_range)
+            let x_range = range
+                .zip(x.as_deref())
+                .map(|((_, min, max), x)| (x, min, max));
+            denoise_values(&y, *window_length, *polyorder, x_range)
         }
         ProcessingOperation::Formula {
             x_column,
             expression,
             a,
             b,
-        } => formula_values(
-            column_values(dataset, *x_column, "formula")?,
-            y,
-            expression,
-            *a,
-            *b,
-        ),
-    }
-}
-
-// Deleted rows remain in the columns for undo. Exclude them from both the
-// midrange and normalization statistics, and leave their stored values intact.
-fn apply_to_retained_values(
-    values: &[f64],
-    alive: &[bool],
-    process: impl FnOnce(&[f64]) -> Result<ProcessingResult, ProcessingError>,
-) -> Result<ProcessingResult, ProcessingError> {
-    let mut retained = values.to_vec();
-    for (value, alive) in retained.iter_mut().zip(alive) {
-        if !alive {
-            *value = f64::NAN;
+        } => {
+            let x = input.column(*x_column, "X")?;
+            let rows = input
+                .rows
+                .iter()
+                .zip(x.iter().zip(&y))
+                .map(|(&row, (&x, &y))| (row, x, y));
+            let values = fitting::evaluate_formula_rows(expression, rows, *a, *b)
+                .map_err(|e| processing_error("formula", e.code, e.reason))?;
+            Ok(ProcessingResult {
+                values,
+                metadata: ProcessingMetadata::Formula {
+                    expression: expression.clone(),
+                    a: *a,
+                    b: *b,
+                },
+            })
         }
     }
-    let mut result = process(&retained)?;
-    for ((value, original), alive) in result.values.iter_mut().zip(values).zip(alive) {
-        if !alive {
-            *value = *original;
-        }
-    }
-    Ok(result)
-}
-
-fn formula_values(
-    x: &[f64],
-    y: &[f64],
-    expression: &str,
-    a: f64,
-    b: f64,
-) -> Result<ProcessingResult, ProcessingError> {
-    let values = fitting::evaluate_formula_values(expression, x, y, a, b)
-        .map_err(|error| processing_error("formula", error.code, error.reason))?;
-    Ok(ProcessingResult {
-        values,
-        metadata: ProcessingMetadata::Formula {
-            expression: expression.to_owned(),
-            a,
-            b,
-        },
-    })
-}
-
-fn column_values<'a>(
-    dataset: &'a DataSet,
-    column: usize,
-    operation: &'static str,
-) -> Result<&'a [f64], ProcessingError> {
-    dataset
-        .columns
-        .get(column)
-        .map(|column| column.values.as_slice())
-        .ok_or_else(|| processing_error(operation, "missing_column", "X 列不存在"))
 }
 
 fn processing_error(
@@ -226,6 +263,218 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_operation_matches_physically_removed_rows_and_preserves_deleted_storage() {
+        let x: Vec<_> = (0..361).map(|i| i as f64).collect();
+        let y: Vec<_> = x
+            .iter()
+            .map(|x| 5.0 + (x * std::f64::consts::TAU / 180.0).cos() + 0.003 * x)
+            .collect();
+        let mut data = dataset(&x, &y);
+        let deleted: Vec<_> = (0..361).filter(|i| i % 7 == 3).collect();
+        data.delete_rows(&deleted);
+        let keep: Vec<_> = data.retained_rows().collect();
+        let compact = dataset(
+            &keep.iter().map(|&i| x[i]).collect::<Vec<_>>(),
+            &keep.iter().map(|&i| y[i]).collect::<Vec<_>>(),
+        );
+        for &i in &deleted {
+            data.columns[0].values[i] = f64::NEG_INFINITY;
+            data.columns[1].values[i] = f64::from_bits(0x7ff8000000000001);
+        }
+        let operations = [
+            ProcessingOperation::Center,
+            ProcessingOperation::CenterNormalize { top_n: 20 },
+            ProcessingOperation::AutoLinearBackground {
+                x_column: 0,
+                zero_baseline: false,
+            },
+            ProcessingOperation::AutoLinearBackground {
+                x_column: 0,
+                zero_baseline: true,
+            },
+            ProcessingOperation::LinearBackground {
+                x_column: 0,
+                left: [0.0, 20.0],
+                right: [340.0, 360.0],
+                zero_baseline: true,
+            },
+            ProcessingOperation::PolynomialBackground {
+                x_column: 0,
+                fit_min: 0.0,
+                fit_max: 360.0,
+                order: 2,
+            },
+            ProcessingOperation::LocalFlatten {
+                x_column: 0,
+                x1: 100.0,
+                x2: 300.0,
+                transition: 10.0,
+                anchor: crate::Anchor::Left,
+                strength: 1.0,
+            },
+            ProcessingOperation::Denoise {
+                window_length: 11,
+                polyorder: 3,
+                range: None,
+            },
+            ProcessingOperation::Denoise {
+                window_length: 11,
+                polyorder: 3,
+                range: Some((0, 100.0, 300.0)),
+            },
+            ProcessingOperation::Formula {
+                x_column: 0,
+                expression: "a*y+b".into(),
+                a: 2.0,
+                b: 1.0,
+            },
+            ProcessingOperation::Formula {
+                x_column: 0,
+                expression: "a*x+b".into(),
+                a: 2.0,
+                b: 1.0,
+            },
+        ];
+        for operation in operations {
+            let output_column = if matches!(&operation, ProcessingOperation::Formula { expression, .. } if expression.contains('x'))
+            {
+                0
+            } else {
+                1
+            };
+            let result = apply_to_dataset(&data, 1, &operation).unwrap();
+            let expected = apply_to_dataset(&compact, 1, &operation).unwrap();
+            let actual: Vec<_> = keep.iter().map(|&i| result.values[i]).collect();
+            assert_close(&actual, &expected.values, 1e-12);
+            assert_eq!(result.metadata, expected.metadata, "{operation:?}");
+            for &i in &deleted {
+                assert_eq!(
+                    result.values[i].to_bits(),
+                    data.columns[output_column].values[i].to_bits(),
+                    "{operation:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn background_and_flatten_use_retained_finite_pairs_only() {
+        let mut data = dataset(
+            &[0.0, 1.0, 2.0, 3.0, 4.0],
+            &[5.0, 7.0, 999.0, 11.0, f64::NAN],
+        );
+        data.delete_rows(&[2]);
+        for operation in [
+            ProcessingOperation::PolynomialBackground {
+                x_column: 0,
+                fit_min: 0.0,
+                fit_max: 4.0,
+                order: 1,
+            },
+            ProcessingOperation::LocalFlatten {
+                x_column: 0,
+                x1: 0.0,
+                x2: 4.0,
+                transition: 0.0,
+                anchor: crate::Anchor::Left,
+                strength: 1.0,
+            },
+        ] {
+            let result = apply_to_dataset(&data, 1, &operation).unwrap();
+            let level = if matches!(operation, ProcessingOperation::LocalFlatten { .. }) {
+                5.0
+            } else {
+                0.0
+            };
+            assert_close(
+                &result.values,
+                &[level, level, 999.0, level, f64::NAN],
+                1e-12,
+            );
+        }
+    }
+
+    #[test]
+    fn denoise_uses_neighbors_after_deletion_without_creating_nan_gaps() {
+        let mut data = dataset(
+            &[0.0, 1.0, 1.5, 2.0, 3.0, 4.0],
+            &[0.0, 1.0, 1000.0, 4.0, 2.0, 4.0],
+        );
+        data.delete_rows(&[2]);
+        let result = apply_to_dataset(
+            &data,
+            1,
+            &ProcessingOperation::Denoise {
+                window_length: 5,
+                polyorder: 1,
+                range: None,
+            },
+        )
+        .unwrap();
+        assert_close(&result.values, &[0.4, 1.3, 1000.0, 2.2, 3.1, 4.0], 1e-12);
+    }
+
+    #[test]
+    fn formulas_skip_deleted_domain_errors_and_report_original_row_numbers() {
+        let mut data = dataset(&[10.0, 20.0, 30.0, 40.0], &[2.0, 0.0, 4.0, 0.0]);
+        data.delete_rows(&[1, 3]);
+        let operation = ProcessingOperation::Formula {
+            x_column: 0,
+            expression: "1/y".into(),
+            a: 1.0,
+            b: 0.0,
+        };
+        assert_close(
+            &apply_to_dataset(&data, 1, &operation).unwrap().values,
+            &[0.5, 0.0, 0.25, 0.0],
+            0.0,
+        );
+        let x_operation = ProcessingOperation::Formula {
+            x_column: 0,
+            expression: "x*2".into(),
+            a: 1.0,
+            b: 0.0,
+        };
+        assert_close(
+            &apply_to_dataset(&data, 1, &x_operation).unwrap().values,
+            &[20.0, 20.0, 60.0, 40.0],
+            0.0,
+        );
+        data.columns[1].values[2] = 0.0;
+        let error = apply_to_dataset(&data, 1, &operation).unwrap_err();
+        assert!(error.reason.contains("第 3 行"), "{error}");
+    }
+
+    #[test]
+    fn invalid_masks_columns_and_no_retained_rows_fail_before_processing() {
+        let original = dataset(&[0.0, 1.0], &[1.0, 2.0]);
+        let mut data = original.clone();
+        data.alive.clear();
+        assert_eq!(
+            apply_to_dataset(&data, 1, &ProcessingOperation::Center)
+                .unwrap_err()
+                .code,
+            "length_mismatch"
+        );
+        data = original.clone();
+        data.columns[1].values.pop();
+        assert_eq!(
+            apply_to_dataset(&data, 1, &ProcessingOperation::Center)
+                .unwrap_err()
+                .code,
+            "length_mismatch"
+        );
+        data = original;
+        data.delete_rows(&[0, 1]);
+        assert_eq!(
+            apply_to_dataset(&data, 1, &ProcessingOperation::Center)
+                .unwrap_err()
+                .code,
+            "no_finite_values"
+        );
     }
 
     #[test]
