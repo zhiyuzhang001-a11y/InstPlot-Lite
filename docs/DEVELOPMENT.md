@@ -61,16 +61,30 @@ excluded cells preserved bit for bit. X formulas map back into the X column,
 and formula errors retain original source row numbers. Do not call a numerical
 kernel on raw dataset columns from a UI or history path.
 
-After edits, `invalidate_derived_state` discards previews and fitted overlays
-whose source rows or selected X/Y columns changed. Other datasets and fits on
-unchanged columns remain intact. Undo and redo report affected inputs through
-the history command, so replay follows the same invalidation rule. An old fit
-is not silently treated as a fit of the edited data; the user fits again.
+After edits, `invalidate_derived_state` discards stale previews and automatically
+recomputes affected in-session fits. Each successful manual fit retains its own
+recipe: model, custom expression/initial parameters, exact columns, optional raw
+X/Y filters and X-unit conversion. Later changes to the fitting window do not
+alter that recipe. Unchanged curves/columns keep their results. Retain-column
+processing copies the relevant recipe to the derived coordinates. Undo/redo and
+point deletion use the same refresh path. A failed refresh reports its reason,
+removes the stale overlay from both display and export, but keeps the recipe so
+undo or a subsequent edit can recover it. Clearing fits also clears recipes.
+Processing explicitly requests a root-viewport repaint after applying changes.
+Batch processing reserves one derived column name across the selected datasets.
+Undo restores the source axis and suspends the removed column’s fit until redo.
+A new successful edit discards those suspended recipes before reusing any names.
+Fit colors follow the source dataset even if another fit temporarily fails.
+Polynomial fits require full column rank. Nonlinear fits check residuals and
+stationarity, rejecting stalled solves rather than exporting the last iterate.
+Imported fit points without an in-session model recipe are not reverse-engineered
+into a new model; automatic refitting applies to fits performed in this session.
 
 The processing regression suite compares every action against physically
 removed rows and checks deleted-cell preservation, smoothing neighbors, formula
 domain errors, and X output. App tests cover current-column chains, batch
-processing in both result modes, undo/redo, default ranges and fit invalidation.
+processing in both result modes, undo/redo, default ranges, automatic refitting,
+per-fit settings, domain failures and export freshness.
 
 ## One-command release
 
@@ -103,7 +117,7 @@ that runs the release gate and complete Windows installer tests only.
 
 ## Download
 
-The [v0.3.8 unsigned preview release](https://github.com/zhiyuzhang001-a11y/InstPlot-Lite/releases/tag/v0.3.8)
+The [v0.3.12 unsigned preview release](https://github.com/zhiyuzhang001-a11y/InstPlot-Lite/releases/tag/v0.3.12)
 provides native installers for Windows x64, Apple Silicon Macs, and Linux x64.
 macOS Intel builds are no longer maintained as of v0.3.1. End users do not need
 Rust, Cargo, Python, or a terminal.

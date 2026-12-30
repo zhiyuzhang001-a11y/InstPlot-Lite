@@ -8,7 +8,7 @@ use crate::{
     fitting::{self, FitMethod},
     fonts,
     processing::{self, ProcessingMetadata, ProcessingOperation},
-    session::{FitOverlay, FitResultState, FitTarget},
+    session::{FitOverlay, FitRecipe, FitResultState, FitTarget},
     ui::delete_confirmation::{self, DeleteAction},
     ui::export_window::{
         self, DataExportFormat, ExportAction, ExportLayout, ExportSelection, ExportWindowData,
@@ -28,7 +28,10 @@ use crate::{
     },
 };
 
+mod fit_refresh;
 mod import;
+#[cfg(test)]
+mod refit_tests;
 mod screenshot;
 mod studio_edit;
 
@@ -423,11 +426,17 @@ impl InstPlotLiteApp {
         };
         let changed = dataset.delete_rows(&pending.rows);
         let count = changed.len();
-        self.history.record_delete(pending.dataset_index, changed);
         if count > 0 {
-            self.invalidate_derived_state(&[(pending.dataset_index, None)]);
+            self.discard_abandoned_fits();
         }
+        self.history.record_delete(pending.dataset_index, changed);
+        let fit_status = if count > 0 {
+            self.invalidate_derived_state(&[(pending.dataset_index, None)])
+        } else {
+            None
+        };
         self.status = format!("已删除 {count} 个点；可使用撤销恢复");
+        self.append_fit_status(fit_status);
     }
 
     fn show_delete_confirmation(&mut self, context: &egui::Context) {
@@ -439,7 +448,10 @@ impl InstPlotLiteApp {
             return;
         };
         match delete_confirmation::show(context, count) {
-            DeleteAction::Confirm => self.apply_pending_deletion(),
+            DeleteAction::Confirm => {
+                self.apply_pending_deletion();
+                context.request_repaint_of(egui::ViewportId::ROOT);
+            }
             DeleteAction::Cancel => {
                 self.pending_deletion = None;
                 self.status = "已取消删除".to_owned();
@@ -523,6 +535,12 @@ impl InstPlotLiteApp {
             self.status = "请至少选择一条曲线".to_owned();
             return;
         }
+        let output_name = if self.processing_settings.result_mode == ProcessingResultMode::Retain {
+            let source = if formula_targets_x { &x_name } else { &y_name };
+            unique_column_name(&self.datasets, &selected, &format!("{source} [{suffix}]"))
+        } else {
+            String::new()
+        };
         let mut pending = Vec::with_capacity(selected.len());
         for dataset_index in selected {
             let Some(dataset) = self.datasets.get(dataset_index) else {
@@ -532,17 +550,7 @@ impl InstPlotLiteApp {
                 if dataset_index == self.active_dataset {
                     return Some(active_index);
                 }
-                let matches: Vec<usize> = dataset
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, column)| (column.name == name).then_some(index))
-                    .collect();
-                if matches.len() == 1 {
-                    Some(matches[0])
-                } else {
-                    None
-                }
+                unique_column_index(dataset, name)
             };
             let Some(x_column) = find_column(&x_name, self.x_column) else {
                 self.status = format!(
@@ -564,7 +572,6 @@ impl InstPlotLiteApp {
             } else {
                 y_column
             };
-            let source_name = &dataset.columns[source_column].name;
             let result = match processing::apply_to_dataset(dataset, y_column, &dataset_operation) {
                 Ok(result) => result,
                 Err(error) => {
@@ -572,27 +579,26 @@ impl InstPlotLiteApp {
                     return;
                 }
             };
-            let column_name = unique_column_name(dataset, &format!("{source_name} [{suffix}]"));
             pending.push((
                 dataset_index,
                 y_column,
                 source_column,
                 dataset_operation,
-                column_name,
                 result,
             ));
         }
         let summary = pending
             .first()
-            .map(|(_, _, _, _, _, result)| processing_summary(&result.metadata))
+            .map(|(_, _, _, _, result)| processing_summary(&result.metadata))
             .unwrap_or_default();
         let mut added_columns = Vec::with_capacity(pending.len());
         let mut replaced_columns = Vec::with_capacity(pending.len());
         let mut active_result_column = None;
         let mut changes = Vec::with_capacity(pending.len());
-        for (dataset_index, y_column, source_column, dataset_operation, column_name, result) in
-            pending
-        {
+        let mut derived_recipes = Vec::new();
+        // Do this after validating the entire batch and before reusing any column name.
+        self.discard_abandoned_fits();
+        for (dataset_index, y_column, source_column, dataset_operation, result) in pending {
             let dataset = &mut self.datasets[dataset_index];
             let column_index = if self.processing_settings.result_mode
                 == ProcessingResultMode::Overwrite
@@ -610,7 +616,7 @@ impl InstPlotLiteApp {
             } else {
                 let column_index = dataset.columns.len();
                 dataset.columns.push(data::NumericColumn {
-                    name: column_name,
+                    name: output_name.clone(),
                     values: result.values,
                 });
                 added_columns.push((
@@ -626,6 +632,26 @@ impl InstPlotLiteApp {
                 dataset_index,
                 Some(dataset.columns[column_index].name.clone()),
             ));
+            if self.processing_settings.result_mode == ProcessingResultMode::Retain {
+                for recipe in &self.fit_results.recipes {
+                    if recipe.target.dataset_index == Some(dataset_index)
+                        && recipe.target.x_column_name == x_name
+                        && recipe.target.y_column_name == y_name
+                    {
+                        let mut derived = recipe.clone();
+                        if formula_targets_x {
+                            derived.x_column = column_index;
+                            derived.target.x_column_name =
+                                dataset.columns[column_index].name.clone();
+                        } else {
+                            derived.y_column = column_index;
+                            derived.target.y_column_name =
+                                dataset.columns[column_index].name.clone();
+                        }
+                        derived_recipes.push(derived);
+                    }
+                }
+            }
             if dataset_index == self.active_dataset {
                 active_result_column = Some(column_index);
             }
@@ -643,7 +669,10 @@ impl InstPlotLiteApp {
                 self.y_column = column_index;
             }
         }
-        self.invalidate_derived_state(&changes);
+        for recipe in derived_recipes {
+            self.store_fit_recipe(recipe);
+        }
+        let fit_status = self.invalidate_derived_state(&changes);
         let axis = if formula_targets_x { "X" } else { "Y" };
         let result_text = if self.processing_settings.result_mode == ProcessingResultMode::Overwrite
         {
@@ -652,6 +681,7 @@ impl InstPlotLiteApp {
             "已保留为派生列"
         };
         self.status = format!("已处理 {processed_count} 条曲线，{axis}：{result_text}；{summary}");
+        self.append_fit_status(fit_status);
     }
 
     fn show_processing_window(&mut self, context: &egui::Context) {
@@ -673,9 +703,8 @@ impl InstPlotLiteApp {
             self.y_column,
         );
         if response.active_dataset != self.active_dataset {
-            self.active_dataset = response.active_dataset;
-            self.clamp_columns();
-            self.reset_after_coordinate_change();
+            self.switch_dataset(response.active_dataset);
+            context.request_repaint_of(egui::ViewportId::ROOT);
         }
         self.processing_open = response.open;
         let Some(action) = response.action else {
@@ -776,6 +805,7 @@ impl InstPlotLiteApp {
             }
         };
         self.apply_processing(operation, &suffix);
+        context.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     fn open_fit_window(&mut self, context: &egui::Context) {
@@ -924,6 +954,7 @@ impl InstPlotLiteApp {
 
         let mut pending = Vec::with_capacity(selected.len());
         let mut summaries = Vec::with_capacity(selected.len());
+        let mut pending_recipes = Vec::with_capacity(selected.len());
         for dataset_index in selected {
             let Some(dataset) = self.datasets.get(dataset_index) else {
                 continue;
@@ -932,13 +963,7 @@ impl InstPlotLiteApp {
                 if dataset_index == self.active_dataset {
                     return Some(active_index);
                 }
-                let matches = dataset
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, column)| (column.name == name).then_some(index))
-                    .collect::<Vec<_>>();
-                (matches.len() == 1).then_some(matches[0])
+                unique_column_index(dataset, name)
             };
             let Some(x_column) = find_column(&x_column_name, self.x_column) else {
                 self.fit_settings.message = format!(
@@ -999,9 +1024,27 @@ impl InstPlotLiteApp {
                     y_column_name: y_column_name.clone(),
                 },
             });
+            pending_recipes.push(FitRecipe {
+                target: pending.last().unwrap().target.clone(),
+                method: method.clone(),
+                x_column,
+                y_column,
+                x_range: self
+                    .fit_settings
+                    .use_x_range
+                    .then_some([self.fit_settings.x_min, self.fit_settings.x_max]),
+                y_range: self
+                    .fit_settings
+                    .use_y_range
+                    .then_some([self.fit_settings.y_min, self.fit_settings.y_max]),
+                x_multiplier: self.fit_settings.unit_conversion.convert(1.0),
+            });
         }
 
         let fitted_count = pending.len();
+        for recipe in pending_recipes {
+            self.store_fit_recipe(recipe);
+        }
         let (added_count, updated_count) =
             store_fit_overlays(&mut self.fit_results.overlays, pending);
         self.fit_settings.message = if fitted_count == 1 {
@@ -1032,13 +1075,12 @@ impl InstPlotLiteApp {
             &mut self.fit_settings,
             &dataset_names,
             self.active_dataset,
-            !self.fit_results.overlays.is_empty(),
+            !self.fit_results.overlays.is_empty() || !self.fit_results.recipes.is_empty(),
         );
         if response.active_dataset != self.active_dataset {
-            self.active_dataset = response.active_dataset;
-            self.clamp_columns();
-            self.reset_after_coordinate_change();
+            self.switch_dataset(response.active_dataset);
             self.refresh_fit_defaults_from_active_dataset();
+            context.request_repaint_of(egui::ViewportId::ROOT);
         }
         self.fit_open = response.open;
         match response.action {
@@ -1047,12 +1089,43 @@ impl InstPlotLiteApp {
                 context.request_repaint();
             }
             FitAction::Clear => {
-                self.fit_results.overlays.clear();
+                self.fit_results = FitResultState::default();
                 self.fit_settings.message = "已清除全部拟合曲线。".to_owned();
                 self.status = "已清除全部拟合曲线".to_owned();
+                context.request_repaint_of(egui::ViewportId::ROOT);
             }
             FitAction::None => {}
         }
+    }
+
+    fn switch_dataset(&mut self, next: usize) {
+        if let (Some(previous), Some(dataset)) = (
+            self.datasets.get(self.active_dataset),
+            self.datasets.get(next),
+        ) {
+            let map = |index: usize| {
+                previous
+                    .columns
+                    .get(index)
+                    .and_then(|c| unique_column_index(dataset, &c.name))
+            };
+            let last = dataset.columns.len().saturating_sub(1);
+            let x = map(self.x_column);
+            let y = map(self.y_column);
+            let mut next_x = x.unwrap_or(self.x_column.min(last));
+            let mut next_y = y.unwrap_or(self.y_column.min(last));
+            if next_x == next_y && self.x_column != self.y_column && last > 0 {
+                if x.is_none() && y.is_some() {
+                    next_x = usize::from(next_y == 0);
+                } else {
+                    next_y = usize::from(next_x == 0);
+                }
+            }
+            (self.x_column, self.y_column) = (next_x, next_y);
+        }
+        self.active_dataset = next;
+        self.clamp_columns();
+        self.reset_after_coordinate_change();
     }
 
     fn clamp_columns(&mut self) {
@@ -1160,8 +1233,8 @@ impl InstPlotLiteApp {
             .iter()
             .map(data::DataSet::display_name)
             .collect();
-        let previous_dataset = self.active_dataset;
-        let dataset_combo = |ui: &mut egui::Ui, app: &mut Self| {
+        let mut selected_dataset = self.active_dataset;
+        let mut dataset_combo = |ui: &mut egui::Ui, app: &mut Self| {
             let response = egui::ComboBox::from_id_salt("active-dataset")
                 .width(if vertical {
                     ui.available_width().max(100.0)
@@ -1176,12 +1249,8 @@ impl InstPlotLiteApp {
                 )
                 .show_ui(ui, |ui| {
                     for (index, name) in dataset_names.iter().enumerate() {
-                        ui.selectable_value(
-                            &mut app.active_dataset,
-                            index,
-                            compact_label(name, 52),
-                        )
-                        .on_hover_text(name);
+                        ui.selectable_value(&mut selected_dataset, index, compact_label(name, 52))
+                            .on_hover_text(name);
                     }
                 })
                 .response;
@@ -1198,9 +1267,8 @@ impl InstPlotLiteApp {
                 dataset_combo(ui, self);
             });
         }
-        if self.active_dataset != previous_dataset {
-            self.clamp_columns();
-            self.reset_after_coordinate_change();
+        if self.active_dataset != selected_dataset {
+            self.switch_dataset(selected_dataset);
         }
 
         let linked_fit = self
@@ -1348,7 +1416,7 @@ impl InstPlotLiteApp {
         self.processing_open = false;
         self.export_selection = None;
         self.fit_open = false;
-        self.fit_results.overlays.clear();
+        self.fit_results = FitResultState::default();
         self.selected_coordinate = None;
         self.status = "已清空数据".to_owned();
     }
@@ -1365,54 +1433,54 @@ impl InstPlotLiteApp {
     fn undo(&mut self) {
         let changes = self.history.undo_changes(&self.datasets);
         if let Some(effect) = self.history.undo(&mut self.datasets) {
+            self.history.restore_axes(
+                self.active_dataset,
+                &mut self.x_column,
+                &mut self.y_column,
+                false,
+            );
             self.clamp_columns();
-            self.invalidate_derived_state(&changes);
+            let fit_status = self.invalidate_derived_state(&changes);
             self.status = match effect {
                 HistoryEffect::Rows(count) => format!("已撤销，恢复 {count} 个点"),
                 HistoryEffect::Column(name) => format!("已撤销数据处理“{name}”"),
                 HistoryEffect::Columns(count) => format!("已撤销 {count} 条曲线的数据处理"),
             };
+            self.append_fit_status(fit_status);
         }
     }
 
     fn redo(&mut self) {
         let changes = self.history.redo_changes(&self.datasets);
         if let Some(effect) = self.history.redo(&mut self.datasets) {
+            self.history.restore_axes(
+                self.active_dataset,
+                &mut self.x_column,
+                &mut self.y_column,
+                true,
+            );
             self.clamp_columns();
-            self.invalidate_derived_state(&changes);
+            let fit_status = self.invalidate_derived_state(&changes);
             self.status = match effect {
                 HistoryEffect::Rows(count) => format!("已重做，删除 {count} 个点"),
                 HistoryEffect::Column(name) => format!("已重做数据处理“{name}”"),
                 HistoryEffect::Columns(count) => format!("已重做 {count} 条曲线的数据处理"),
             };
+            self.append_fit_status(fit_status);
         }
     }
 
-    // Any edit invalidates previews; fitted results are invalidated only when
-    // their actual source rows or X/Y columns change. Other curves stay intact.
-    fn invalidate_derived_state(&mut self, changes: &[(usize, Option<String>)]) {
+    // Refresh only fits whose real inputs changed; unrelated curves stay intact.
+    fn invalidate_derived_state(&mut self, changes: &[(usize, Option<String>)]) -> Option<String> {
         self.processing_settings.linear_preview = None;
-        let previous_count = self.fit_results.overlays.len();
-        self.fit_results.overlays.retain(|overlay| {
-            !changes.iter().any(|(index, column)| {
-                self.datasets.get(*index).is_some_and(|dataset| {
-                    overlay.target.source_dataset_ids.contains(&dataset.plot_id)
-                        && column.as_ref().is_none_or(|name| {
-                            name == &overlay.target.x_column_name
-                                || name == &overlay.target.y_column_name
-                        })
-                })
-            })
-        });
-        if self.fit_results.overlays.len() != previous_count {
-            self.fit_settings.message = "源数据已变化，相关旧拟合已失效，请重新拟合。".to_owned();
-        }
+        let fit_status = self.refresh_changed_fits(changes);
         if changes
             .iter()
             .any(|(index, _)| *index == self.active_dataset)
         {
             self.reset_after_coordinate_change();
         }
+        fit_status
     }
 }
 
@@ -1426,17 +1494,17 @@ impl eframe::App for InstPlotLiteApp {
             egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
             egui::Key::Z,
         );
-        if ui
-            .ctx()
-            .input_mut(|input| input.consume_shortcut(&undo_shortcut))
-        {
-            self.undo();
-        }
+        // egui also matches Shift+Command+Z against Command+Z. Consume redo first.
         if ui
             .ctx()
             .input_mut(|input| input.consume_shortcut(&redo_shortcut))
         {
             self.redo();
+        } else if ui
+            .ctx()
+            .input_mut(|input| input.consume_shortcut(&undo_shortcut))
+        {
+            self.undo();
         }
         let dropped_paths = ui.ctx().input(|input| {
             input
@@ -1604,21 +1672,28 @@ fn data_export_text_format(format: DataExportFormat) -> Option<data_export::Text
     }
 }
 
-fn unique_column_name(dataset: &data::DataSet, requested: &str) -> String {
-    if !dataset
+fn unique_column_index(dataset: &data::DataSet, name: &str) -> Option<usize> {
+    let mut matches = dataset
         .columns
         .iter()
-        .any(|column| column.name == requested)
-    {
+        .enumerate()
+        .filter_map(|(i, column)| (column.name == name).then_some(i));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn unique_column_name(datasets: &[data::DataSet], selected: &[usize], requested: &str) -> String {
+    let names: std::collections::HashSet<_> = selected
+        .iter()
+        .filter_map(|i| datasets.get(*i))
+        .flat_map(|d| d.columns.iter().map(|column| column.name.as_str()))
+        .collect();
+    if !names.contains(requested) {
         return requested.to_owned();
     }
     for number in 2.. {
         let candidate = format!("{requested} {number}");
-        if !dataset
-            .columns
-            .iter()
-            .any(|column| column.name == candidate)
-        {
+        if !names.contains(candidate.as_str()) {
             return candidate;
         }
     }
@@ -1739,7 +1814,7 @@ fn processing_summary(metadata: &ProcessingMetadata) -> String {
 #[cfg(test)]
 mod linear_batch_tests {
     use super::*;
-    fn app() -> InstPlotLiteApp {
+    pub(super) fn app() -> InstPlotLiteApp {
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
         let mut app = InstPlotLiteApp::new(&cc, Vec::new(), None);
         let dataset = |id: &str, slope: f64| data::DataSet {
@@ -1895,13 +1970,14 @@ mod linear_batch_tests {
     }
 
     #[test]
-    fn edits_undo_and_redo_invalidate_only_fits_with_changed_inputs() {
+    fn edits_and_history_refresh_fits_without_changing_other_curves() {
         let mut app = app();
         app.fit_settings.scope = FitScope::Selected;
         app.fit_settings.selected_datasets = vec![true, true];
         app.fit_settings.degree = 1;
         app.execute_fit();
         assert_eq!(app.fit_results.overlays.len(), 2);
+        let other_points = app.fit_results.overlays[1].points.clone();
         app.pending_deletion = Some(PendingDeletion {
             dataset_index: 0,
             rows: vec![2],
@@ -1909,42 +1985,195 @@ mod linear_batch_tests {
             y_column: 1,
         });
         app.apply_pending_deletion();
-        assert_eq!(app.fit_results.overlays.len(), 1);
+        assert_eq!(app.fit_results.overlays.len(), 2);
         assert_eq!(
-            app.fit_results.overlays[0].target.source_dataset_ids,
-            vec!["b"]
+            app.fit_results
+                .overlays
+                .iter()
+                .find(|fit| fit.target.source_dataset_ids == ["b"])
+                .unwrap()
+                .points,
+            other_points
         );
         let (x, y) = app.collect_fit_values(0, 0, 1).unwrap();
         assert_eq!(x.len(), 3);
         assert_eq!(y, vec![5.0, 7.0, 25.0]);
-        app.fit_settings.scope = FitScope::Current;
-        app.execute_fit();
-        assert_eq!(app.fit_results.overlays.len(), 2);
         app.undo();
-        assert_eq!(app.fit_results.overlays.len(), 1);
-        app.execute_fit();
+        assert_eq!(app.fit_results.overlays.len(), 2);
         app.redo();
-        assert_eq!(app.fit_results.overlays.len(), 1);
-        app.execute_fit();
+        assert_eq!(app.fit_results.overlays.len(), 2);
         app.processing_settings.scope = ProcessingScope::Current;
         app.processing_settings.result_mode = ProcessingResultMode::Retain;
         app.apply_processing(ProcessingOperation::Center, "对称");
         assert_eq!(
             app.fit_results.overlays.len(),
-            2,
-            "retaining a new column does not change original fit inputs"
+            3,
+            "retaining a derived column also creates a corresponding updated fit"
         );
-        app.execute_fit();
-        assert_eq!(app.fit_results.overlays.len(), 3);
         app.processing_settings.result_mode = ProcessingResultMode::Overwrite;
         app.apply_processing(ProcessingOperation::Center, "对称");
-        assert_eq!(app.fit_results.overlays.len(), 2);
-        app.execute_fit();
+        assert_eq!(app.fit_results.overlays.len(), 3);
         app.undo();
-        assert_eq!(app.fit_results.overlays.len(), 2);
-        app.execute_fit();
+        assert_eq!(app.fit_results.overlays.len(), 3);
         app.redo();
+        assert_eq!(app.fit_results.overlays.len(), 3);
+    }
+
+    #[test]
+    fn automatic_refit_uses_each_saved_model_and_updates_equation_and_exports() {
+        let mut app = app();
+        app.fit_settings.scope = FitScope::Selected;
+        app.fit_settings.selected_datasets = vec![true, true];
+        app.fit_settings.degree = 1;
+        app.execute_fit();
+        // Later UI choices must not silently change an existing fit recipe.
+        app.fit_settings.degree = 10;
+        app.apply_processing(
+            ProcessingOperation::Formula {
+                x_column: 0,
+                expression: "y+10".into(),
+                a: 1.0,
+                b: 0.0,
+            },
+            "公式",
+        );
+        assert!(app.status.contains("自动更新 2 条"), "{}", app.status);
         assert_eq!(app.fit_results.overlays.len(), 2);
+        for fit in &app.fit_results.overlays {
+            let slope = if fit.target.source_dataset_ids == ["a"] {
+                2.0
+            } else {
+                3.0
+            };
+            for [x, y] in &fit.points {
+                assert!((y - (15.0 + slope * x)).abs() < 1e-9);
+            }
+            assert!(fit.r2 > 0.99999);
+        }
+        let exports = app.fit_exports_for_dataset(0);
+        assert_eq!(exports.len(), 1);
+        assert!((exports[0].points[0][1] - 15.0).abs() < 1e-9);
+        app.undo();
+        assert!((app.fit_exports_for_dataset(0)[0].points[0][1] - 5.0).abs() < 1e-9);
+        app.redo();
+        assert!((app.fit_exports_for_dataset(0)[0].points[0][1] - 15.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn derived_x_and_y_fits_follow_selected_columns_and_restore_after_history() {
+        for expression in ["y+10", "x+10"] {
+            let mut app = app();
+            app.fit_settings.degree = 1;
+            app.execute_fit();
+            app.processing_settings.scope = ProcessingScope::Current;
+            app.processing_settings.result_mode = ProcessingResultMode::Retain;
+            app.apply_processing(
+                ProcessingOperation::Formula {
+                    x_column: 0,
+                    expression: expression.into(),
+                    a: 1.0,
+                    b: 0.0,
+                },
+                "公式",
+            );
+            assert_eq!(app.fit_results.overlays.len(), 2);
+            let fit = app
+                .fit_results
+                .overlays
+                .iter()
+                .find(|fit| {
+                    fit.target.x_column_name.contains('[') || fit.target.y_column_name.contains('[')
+                })
+                .unwrap();
+            for [x, y] in &fit.points {
+                let expected = if expression.starts_with('x') {
+                    5.0 + 2.0 * (x - 10.0)
+                } else {
+                    15.0 + 2.0 * x
+                };
+                assert!((y - expected).abs() < 1e-9);
+            }
+            app.undo();
+            assert_eq!(app.fit_results.overlays.len(), 1);
+            app.redo();
+            assert_eq!(app.fit_results.overlays.len(), 2);
+        }
+    }
+
+    #[test]
+    fn failed_refit_never_exports_stale_results_and_undo_recovers_recipe() {
+        let mut app = app();
+        app.datasets[0].columns[0].values = vec![1.0, 2.0, 4.0, 5.0];
+        app.datasets[0].columns[1].values = vec![1.0, 4.0, 16.0, 25.0];
+        app.fit_settings.kind = FitKind::Power;
+        app.execute_fit();
+        assert_eq!(app.fit_results.overlays.len(), 1);
+        app.processing_settings.scope = ProcessingScope::Current;
+        app.apply_processing(
+            ProcessingOperation::Formula {
+                x_column: 0,
+                expression: "-y".into(),
+                a: 1.0,
+                b: 0.0,
+            },
+            "公式",
+        );
+        assert!(app.status.contains("失败"), "{}", app.status);
+        assert!(app.fit_results.overlays.is_empty());
+        assert!(app.fit_exports_for_dataset(0).is_empty());
+        assert_eq!(app.fit_results.recipes.len(), 1);
+        app.undo();
+        assert_eq!(app.fit_results.overlays.len(), 1);
+        app.redo();
+        assert!(app.fit_results.overlays.is_empty());
+    }
+
+    #[test]
+    fn automatic_custom_refit_preserves_ranges_initial_values_and_angle_conversion() {
+        let mut app = app();
+        app.datasets[0].columns[0].values = vec![0.0, 90.0, 180.0, 270.0];
+        app.datasets[0].columns[1].values = vec![
+            3.0,
+            3.0 + std::f64::consts::PI,
+            3.0 + 2.0 * std::f64::consts::PI,
+            999.0,
+        ];
+        app.fit_settings.kind = FitKind::Custom;
+        app.fit_settings.expression = "a*x+b".into();
+        app.fit_settings.initial_parameters = "1,0".into();
+        app.fit_settings.unit_conversion = XUnitConversion::DegreesToRadians;
+        app.fit_settings.use_x_range = true;
+        app.fit_settings.x_min = 0.0;
+        app.fit_settings.x_max = 180.0;
+        app.execute_fit();
+        assert_eq!(app.fit_results.overlays.len(), 1);
+        app.fit_settings.expression = "invalid".into();
+        app.fit_settings.initial_parameters = "invalid".into();
+        app.fit_settings.unit_conversion = XUnitConversion::None;
+        app.fit_settings.use_x_range = false;
+        app.processing_settings.scope = ProcessingScope::Current;
+        app.apply_processing(
+            ProcessingOperation::Formula {
+                x_column: 0,
+                expression: "y+10".into(),
+                a: 1.0,
+                b: 0.0,
+            },
+            "公式",
+        );
+        assert_eq!(app.fit_results.overlays.len(), 1, "{}", app.status);
+        let fit = &app.fit_results.overlays[0];
+        for [x, y] in &fit.points {
+            assert!((y - (13.0 + 2.0 * x.to_radians())).abs() < 1e-7);
+        }
+        assert!((fit.points.last().unwrap()[0] - 180.0).abs() < 1e-9);
+        // Explicit saved Y filters also remain in force and may cause failure.
+        app.fit_results.recipes[0].y_range = Some([0.0, 1.0]);
+        let message = app
+            .invalidate_derived_state(&[(0, Some("y".into()))])
+            .unwrap();
+        assert!(message.contains("失败"));
+        assert!(app.fit_results.overlays.is_empty());
     }
 
     #[test]

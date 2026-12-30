@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "instplot-lite"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "ed25519-dalek",
  "eframe",

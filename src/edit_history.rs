@@ -236,6 +236,49 @@ pub struct EditHistory {
 }
 
 impl EditHistory {
+    // Called only after a successful history step. The moved command contains
+    // the original per-dataset indices, even for batches with reordered columns.
+    pub fn restore_axes(&self, active: usize, x: &mut usize, y: &mut usize, redo: bool) {
+        let moved = if redo {
+            self.undo.back()
+        } else {
+            self.redo.last()
+        };
+        let added = match moved {
+            Some(EditCommand::AddColumn(command)) => std::slice::from_ref(command),
+            Some(EditCommand::AddColumns(commands)) => commands.as_slice(),
+            _ => return,
+        };
+        let Some(command) = added.iter().find(|c| c.dataset_index == active) else {
+            return;
+        };
+        let derived = command.column_index;
+        let (original, targets_x) = match &command.operation {
+            ProcessingOperation::Formula {
+                x_column,
+                expression,
+                ..
+            } if crate::fitting::formula_output_axis(expression)
+                == Ok(crate::fitting::FormulaAxis::X) =>
+            {
+                (*x_column, true)
+            }
+            _ => (command.source_column, false),
+        };
+        if redo {
+            let axis = if targets_x { x } else { y };
+            if *axis == original {
+                *axis = derived;
+            }
+        } else {
+            for axis in [x, y] {
+                if *axis == derived {
+                    *axis = original;
+                }
+            }
+        }
+    }
+
     pub fn undo_changes(&self, datasets: &[DataSet]) -> Vec<(usize, Option<String>)> {
         self.undo
             .back()

@@ -128,7 +128,7 @@ pub fn show(plot_ui: &mut PlotUi<'_>, input: PlotSeriesInput<'_>) -> Vec<egui::I
         plot_ui.line(
             Line::new(fit_name, fit.points.clone())
                 .id(fit_id)
-                .color(fit_color(fit_index))
+                .color(fit_color(fit, fit_index))
                 .width(if is_active { 3.5 } else { 1.8 }),
         );
     }
@@ -274,7 +274,8 @@ fn series_color(index: usize) -> Color32 {
     COLORS[index % COLORS.len()]
 }
 
-fn fit_color(index: usize) -> Color32 {
+pub(crate) fn fit_color(fit: &FitOverlay, fallback: usize) -> Color32 {
+    let index = fit.target.dataset_index.unwrap_or(fallback);
     const COLORS: [Color32; 6] = [
         Color32::from_rgb(255, 196, 64),
         Color32::from_rgb(246, 126, 188),
