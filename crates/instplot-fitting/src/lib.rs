@@ -434,6 +434,9 @@ fn validate_values(x: &[f64], y: &[f64]) -> Result<(), FitError> {
     if x.iter().chain(y).any(|value| !value.is_finite()) {
         return Err(FitError::new("invalid_values", "拟合数据包含 NaN 或无穷值"));
     }
+    if x.iter().all(|value| *value == x[0]) {
+        return Err(FitError::new("degenerate_x", "拟合至少需要两个不同的 X 值"));
+    }
     Ok(())
 }
 
@@ -459,9 +462,16 @@ fn polynomial_fit(x: &[f64], y: &[f64], degree: usize) -> Result<PolynomialSolut
         ((x[row] - center) / scale).powi((degree - column) as i32)
     });
     let target = DVector::from_column_slice(y);
-    let normalized_coefficients: Vec<f64> = matrix
-        .svd(true, true)
-        .solve(&target, f64::EPSILON.sqrt())
+    let svd = matrix.svd(true, true);
+    let tolerance = f64::EPSILON.sqrt();
+    if svd.rank(tolerance) < degree + 1 {
+        return Err(FitError::new(
+            "degenerate_x",
+            format!("X 值重复或过于接近，无法确定唯一的 {degree} 阶多项式"),
+        ));
+    }
+    let normalized_coefficients: Vec<f64> = svd
+        .solve(&target, tolerance)
         .ok()
         .map(|solution| solution.iter().copied().collect())
         .filter(|values: &Vec<f64>| values.iter().all(|value| value.is_finite()))
@@ -496,22 +506,7 @@ fn normalized_to_original(coefficients: &[f64], center: f64, scale: f64) -> Vec<
 }
 
 fn linear_fit(x: &[f64], y: &[f64]) -> Result<[f64; 2], FitError> {
-    let matrix = DMatrix::from_fn(
-        x.len(),
-        2,
-        |row, column| {
-            if column == 0 { x[row] } else { 1.0 }
-        },
-    );
-    let target = DVector::from_column_slice(y);
-    let solution = matrix
-        .svd(true, true)
-        .solve(&target, f64::EPSILON.sqrt())
-        .ok()
-        .ok_or_else(|| FitError::new("solver_failure", "线性拟合矩阵不可解"))?;
-    if solution.iter().any(|value| !value.is_finite()) {
-        return Err(numeric_failure());
-    }
+    let solution = polynomial_fit(x, y, 1)?.original_coefficients;
     Ok([solution[0], solution[1]])
 }
 
@@ -542,10 +537,24 @@ where
     F: Fn(f64, &[f64]) -> f64 + ?Sized,
 {
     let parameter_count = parameters.len();
+    if parameter_count > x.len() {
+        return Err(FitError::new(
+            "insufficient_points",
+            "有效点数少于拟合参数个数",
+        ));
+    }
     let mut lambda = 1e-3;
     let mut current_error = squared_error(x, y, &parameters, evaluator)?;
-    let mut accepted_any = false;
+    let signal_norm = y.iter().fold(0.0_f64, |norm, v| norm.hypot(*v));
+    if !signal_norm.is_finite() {
+        return Err(numeric_failure());
+    }
+    let stalled = || FitError::new("solver_failure", "非线性拟合未能收敛，请检查模型或调整初值");
     for _ in 0..250 {
+        // An exact initial estimate is valid even if no step can improve it.
+        if current_error.sqrt() <= 64.0 * f64::EPSILON * signal_norm {
+            return Ok(parameters);
+        }
         let predicted = evaluate_all(x, &parameters, evaluator)?;
         let mut jacobian = DMatrix::zeros(x.len(), parameter_count);
         for column in 0..parameter_count {
@@ -570,12 +579,62 @@ where
                 .zip(&predicted)
                 .map(|(actual, model)| actual - model),
         );
+        // Scale each parameter separately. A tiny step caused by heavy damping
+        // is not evidence of convergence, especially for small signals.
+        let mut scales = Vec::with_capacity(parameter_count);
+        for mut column in jacobian.column_iter_mut() {
+            let scale = column.norm();
+            if !scale.is_finite() {
+                return Err(numeric_failure());
+            }
+            if scale > 0.0 {
+                column /= scale;
+            }
+            scales.push(scale);
+        }
         let transpose = jacobian.transpose();
         let mut normal = &transpose * &jacobian;
-        for index in 0..parameter_count {
-            normal[(index, index)] += lambda * (normal[(index, index)].abs() + 1.0);
-        }
         let gradient = transpose * residual;
+        if gradient.amax() <= 1e-7 * current_error.sqrt() {
+            // A zero derivative can also be a flat start or a maximum (a²*x
+            // at a=0). Check both directions at decreasing step sizes for
+            // flat parameters so the first probe cannot skip a tiny minimum.
+            if parameter_count > 1 && normal.rank(1e-12) < parameter_count {
+                return Err(stalled());
+            }
+            let mut probe = parameters.clone();
+            for i in 0..parameter_count {
+                if scales[i] != 0.0 {
+                    continue;
+                }
+                let mut step = f64::EPSILON.sqrt().sqrt() * (1.0 + parameters[i].abs());
+                let mut higher = false;
+                for _ in 0..24 {
+                    let mut close = true;
+                    for direction in [-1.0, 1.0] {
+                        probe[i] = parameters[i] + direction * step;
+                        let error = squared_error(x, y, &probe, evaluator)?;
+                        if error < current_error * (1.0 - 1e-12) {
+                            return Err(stalled());
+                        }
+                        higher |= error > current_error * (1.0 + 1e-12);
+                        close &= error <= current_error * 1.000001;
+                    }
+                    if close {
+                        break;
+                    }
+                    step *= 0.1;
+                }
+                probe[i] = parameters[i];
+                if !higher {
+                    return Err(stalled());
+                }
+            }
+            return Ok(parameters);
+        }
+        for index in 0..parameter_count {
+            normal[(index, index)] += lambda;
+        }
         let Some(delta) = normal.lu().solve(&gradient) else {
             lambda *= 10.0;
             if lambda > 1e16 {
@@ -585,25 +644,22 @@ where
         };
         let candidate: Vec<f64> = parameters
             .iter()
-            .zip(delta.iter())
-            .map(|(parameter, change)| parameter + change)
+            .zip(delta.iter().zip(scales))
+            .map(|(parameter, (change, scale))| {
+                if scale > 0.0 {
+                    parameter + change / scale
+                } else {
+                    *parameter
+                }
+            })
             .collect();
         let candidate_error = squared_error(x, y, &candidate, evaluator);
         if let Ok(candidate_error) = candidate_error
             && candidate_error < current_error
         {
-            let improvement = current_error - candidate_error;
-            let change_norm = delta.norm();
-            let parameter_norm = DVector::from_column_slice(&candidate).norm();
             parameters = candidate;
             current_error = candidate_error;
-            accepted_any = true;
             lambda = (lambda / 3.0).max(1e-12);
-            if improvement <= 1e-12 * (1.0 + current_error)
-                || change_norm <= 1e-10 * (1.0 + parameter_norm)
-            {
-                break;
-            }
         } else {
             lambda *= 10.0;
             if lambda > 1e16 {
@@ -611,10 +667,7 @@ where
             }
         }
     }
-    if !accepted_any && !current_error.is_finite() {
-        return Err(FitError::new("solver_failure", "非线性拟合未能收敛"));
-    }
-    Ok(parameters)
+    Err(stalled())
 }
 
 fn squared_error<F>(
@@ -1129,6 +1182,65 @@ mod tests {
         let result = fit_values(&x, &power, &FitMethod::Power).unwrap();
         assert_close(result.parameters[0], 1.7, 1e-5);
         assert_close(result.parameters[1], 2.2, 1e-5);
+    }
+
+    #[test]
+    fn flat_start_does_not_hide_a_small_better_solution() {
+        let method = FitMethod::Custom {
+            expression: "a*a*x".into(),
+            initial_parameters: vec![0.],
+        };
+        assert_eq!(
+            fit_values(&[1., 2., 3.], &[1e-15, 2e-15, 3e-15], &method)
+                .unwrap_err()
+                .code,
+            "solver_failure"
+        );
+    }
+
+    #[test]
+    fn noisy_nonlinear_fits_work_at_small_and_regular_signal_scales() {
+        let x: Vec<f64> = (1..=100).map(|i| i as f64 / 20.).collect();
+        for scale in [1., 1e-9, 1e-15] {
+            for method in [
+                FitMethod::Exponential,
+                FitMethod::Power,
+                FitMethod::Custom {
+                    expression: "a*sin(b*x+c)".into(),
+                    initial_parameters: vec![1.7 * scale, 1.45, 0.1],
+                },
+            ] {
+                let y: Vec<f64> = x
+                    .iter()
+                    .map(|v| {
+                        let exact = match method {
+                            FitMethod::Exponential => 2. * (0.3 * v).exp(),
+                            FitMethod::Power => 1.7 * v.powf(2.2),
+                            _ => 2. * (1.5 * v + 0.2).sin(),
+                        };
+                        scale * (exact + 0.003 * (50. * v).sin())
+                    })
+                    .collect();
+                let result = fit_values(&x, &y, &method)
+                    .unwrap_or_else(|e| panic!("{method:?} at {scale}: {e}"));
+                assert!(result.r2 > 0.9999, "{method:?} at {scale}: {}", result.r2);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_initial_parameters_and_repeated_but_sufficient_x_are_valid() {
+        let x = [0., 1., 1., 2.];
+        let y = [1., 3., 3., 5.];
+        for method in [
+            FitMethod::Polynomial { degree: 2 },
+            FitMethod::Custom {
+                expression: "a*x+b".into(),
+                initial_parameters: vec![2., 1.],
+            },
+        ] {
+            assert_close(fit_values(&x, &y, &method).unwrap().r2, 1., 1e-10);
+        }
     }
 
     #[test]
